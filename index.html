@@ -3245,5 +3245,211 @@ body .responsive-audio #sndBtn {
  #menu > .responsive-audio { top: 24px; bottom: auto; left: 50%; right: auto; width: auto; transform: translateX(-50%); }
 }
 </style>
+<style id="server-progress-css">
+#mcProgressStatus{position:relative;max-width:calc(100% - 32px);width:fit-content;margin:8px auto;padding:6px 12px;background:#fff8d7;color:#173f2a;border-radius:12px;font:600 14px 'Baloo 2',sans-serif;overflow-wrap:anywhere;text-align:center}
+#mcProgressStatus[hidden]{display:none}
+</style>
+<script id="server-progress">
+/* Progres siswa: server adalah sumber utama, cache lokal untuk kiriman tertunda. */
+(() => {
+  const norm = s => String(s).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  const identity = s => JSON.stringify([norm(s.nama), norm(s.kelas)]);
+  const empty = () => ({version: 1, answers: {}, forms: {}, submissions: {}, drag: {}, profile: null, cursor: null});
+  let user = null, state = empty(), revision = 0, packet = null, dirty = false;
+  let loading = false, saving = false, restoring = false, conflict = false, timer;
+  const cacheKey = () => 'mc-server-progress:' + identity(user);
+  const status = document.createElement('div');
+  status.id = 'mcProgressStatus'; status.setAttribute('role', 'status');
+  status.hidden = true;
+  function mountStatus() {
+    const screen = document.querySelector('.screen.active');
+    const host = screen?.querySelector('.win-b') || screen?.querySelector('.learning-menu');
+    if (host && status.parentElement !== host) {
+      if (screen.id === 'menu') host.append(status); else host.prepend(status);
+    }
+  }
+  const say = text => {mountStatus(); status.textContent = text; status.hidden = !text || !user || MODE_GURU;};
+  function cache() {
+    if (!user) return;
+    try {localStorage.setItem(cacheKey(), JSON.stringify({revision, state, packet, dirty}));} catch (_) {}
+  }
+  async function request(body) {
+    if (!SCRIPT_URL) throw Error('Alamat penyimpanan belum diatur. Hubungi guru.');
+    const response = await fetch(SCRIPT_URL, {
+      method: 'POST', headers: {'Content-Type': 'text/plain;charset=UTF-8'},
+      body: JSON.stringify(body), signal: AbortSignal.timeout(25000)
+    });
+    if (!response.ok) throw Error('Server belum dapat dihubungi. Coba lagi.');
+    const result = await response.json();
+    if (result.protocol !== 1 && result.ok) throw Error('Server perlu diperbarui oleh guru agar progres bisa dipulihkan.');
+    return result;
+  }
+  function changed() {
+    if (!user || loading || restoring || MODE_GURU || conflict) return;
+    state.answers = structuredClone(JW);
+    state.profile = kelompok ? {k: kelompok, s: skorTes} : null;
+    dirty = true; cache(); say('⏳ Perubahan belum tersimpan di server');
+    clearTimeout(timer); timer = setTimeout(save, 1800);
+  }
+  async function save() {
+    if (!user || loading || saving || conflict || MODE_GURU || (!dirty && !packet)) return;
+    if (!navigator.onLine) {say('📡 Offline · jawaban disimpan sementara di perangkat'); return;}
+    saving = true;
+    const account = user;
+    if (!packet) {
+      packet = {jenis: 'progres-simpan', ...user, revision,
+        operation: crypto.randomUUID(), state: structuredClone(state)};
+      dirty = false; cache();
+    }
+    say('⏳ Menyimpan progres ke server…');
+    try {
+      const result = await request(packet);
+      if (account !== user) return;
+      if (!result.ok) {
+        if (result.conflict) conflict = true;
+        throw Error(result.message || 'Progres belum tersimpan.');
+      }
+      revision = result.revision; packet = null; cache();
+      say(dirty ? '⏳ Masih ada perubahan yang belum tersimpan' : '✓ Progres tersimpan di server');
+    } catch (error) {say(error.message || 'Gagal menyimpan. Akan dicoba lagi saat online.');}
+    finally {saving = false; if (dirty && !packet && !conflict) timer = setTimeout(save, 1800);}
+  }
+  const active = () => document.querySelector('.screen.active');
+  const pageKey = () => {
+    const id = active()?.id;
+    return id === 'flow' ? ($('flowBody').dataset.progressKey || ['flow', topik, LV, pi].join('|')) : id;
+  };
+  const fields = () => [...(active()?.querySelectorAll('textarea,input,select') || [])]
+    .filter(el => !['file', 'button', 'submit', 'hidden', 'password'].includes(el.type)
+      && !el.closest('.responsive-audio,#mcMusicPop') && !['lgNama', 'lgKelas'].includes(el.id));
+  const learning = () => user && !MODE_GURU && !['cover', 'ready', 'login', 'guru', 'profil', 'petunjuk', 'capaian'].includes(active()?.id);
+  function capture() {
+    if (!learning() || restoring || loading || conflict) return;
+    const key = pageKey(), values = fields();
+    // Hasil tes mengganti formulir. Pertahankan isian yang ditulis sebelum dikumpulkan.
+    if (values.length) state.forms[key] = values.map(el => ({value: el.value, checked: !!el.checked}));
+    if (active().id === 'flow') {
+      state.drag[key] = [...active().querySelectorAll('.dd-act')].map(root => ({
+        zones: [...root.querySelectorAll('.dd-zone,.dd-cell')].map(z => ({
+          done: z.dataset.done === '1', value: z.dataset.done === '1' ? z.textContent : '',
+          chips: [...z.querySelectorAll('.dd-chip')].map(c => c.dataset.v)
+        })), wrong: Number(root.dataset.salah || 0), complete: Number(root.dataset.beres || 0)
+      }));
+    }
+    state.cursor = {screen: active().id, topik, level: LV, page: pi};
+    changed();
+  }
+  function restore() {
+    if (!learning()) return;
+    mountStatus();
+    restoring = true;
+    try {
+      const key = pageKey(), saved = state.forms[key] || [];
+      fields().forEach((el, i) => {
+        if (!saved[i]) return;
+        if (el.type === 'checkbox' || el.type === 'radio') el.checked = saved[i].checked;
+        else el.value = saved[i].value;
+      });
+      const submitted = state.submissions[key];
+      if (submitted && !active().querySelector('.mc-submitted')) {
+        const box = document.createElement('p'); box.className = 'box ex mc-submitted';
+        box.textContent = 'Jawaban sudah dikumpulkan pada ' + submitted.time + '. Skor: ' + submitted.score + '%. Isianmu tetap tersedia di bawah.';
+        document.getElementById(key === 'tes' ? 'tesBody' : 'asesmenBody')?.prepend(box);
+      }
+      const drag = state.drag[key] || [];
+      [...active().querySelectorAll('.dd-act')].forEach((root, i) => {
+        const saved = drag[i]; if (!saved) return;
+        [...root.querySelectorAll('.dd-zone,.dd-cell')].forEach((z, j) => {
+          const zone = saved.zones[j]; if (!zone) return;
+          if (zone.done) {
+            const chip = [...root.querySelectorAll('.dd-pool .dd-chip')].find(c => c.dataset.v === zone.value);
+            if (chip) chip.remove();
+            z.textContent = zone.value; z.dataset.done = '1'; z.classList.add('dd-ok');
+          }
+          zone.chips.forEach(value => {
+            const chip = [...root.querySelectorAll('.dd-pool .dd-chip')].find(c => c.dataset.v === value);
+            if (chip && z.querySelector('.dd-in')) {chip.disabled = true; chip.classList.add('dd-done'); z.querySelector('.dd-in').append(chip);}
+          });
+        });
+        root.dataset.salah = saved.wrong; root.dataset.beres = saved.complete;
+        if (saved.complete) root.querySelector('.dd-msg').textContent = saved.complete >= Number(root.dataset.need) ? '✓ Aktivitas sudah selesai.' : 'Progres aktivitas sudah dipulihkan.';
+      });
+    } finally {restoring = false;}
+  }
+  const login = masuk;
+  masuk = async function () {
+    if (loading || saving) return;
+    const nama = $('lgNama').value.normalize('NFKC').trim().replace(/\s+/g, ' ');
+    const kelas = $('lgKelas').value.normalize('NFKC').trim().replace(/\s+/g, ' ');
+    if (!nama || !kelas) {$('lgFb').textContent = 'Nama dan kelas wajib diisi ya.'; return;}
+    loading = true; $('lgFb').textContent = 'Memuat jawaban dari server…';
+    try {
+      const result = await request({jenis: 'progres-muat', nama, kelas});
+      if (!result.ok) throw Error(result.message || 'Gagal memuat progres.');
+      user = {nama, kelas}; state = result.state || empty(); revision = result.revision;
+      packet = null; dirty = false; conflict = false;
+      try {
+        const cached = JSON.parse(localStorage.getItem(cacheKey()) || 'null');
+        if (cached && cached.revision === revision && (cached.dirty || cached.packet)) {
+          state = cached.state; packet = cached.packet; dirty = cached.dirty;
+        } else if (cached?.packet?.operation && cached.revision + 1 === revision) {
+          // Kiriman terakhir mungkin berhasil tepat sebelum browser ditutup.
+          // Pakai data server; jangan menimpa revisi yang lebih baru.
+        }
+      } catch (_) {}
+      JW = state.answers || {}; SISWA = user;
+      localStorage.setItem('jawab2:' + sid(), JSON.stringify(JW));
+      PROF[sid()] = state.profile; localStorage.setItem('profil', JSON.stringify(PROF));
+      $('lgNama').value = nama; $('lgKelas').value = kelas;
+      login();
+      $('lgFb').textContent = '';
+      loading = false;
+      say(dirty || packet ? '⏳ Melanjutkan penyimpanan yang tertunda' : '✓ Progres berhasil dimuat dari server');
+      if (state.cursor?.screen === 'flow' && ['senilai', 'berbalik'].includes(state.cursor.topik)
+          && ['independent', 'instruction', 'frustation'].includes(state.cursor.level)) {
+        topik = state.cursor.topik; LV = state.cursor.level;
+        PG = (topik === 'berbalik' ? FB : FL)[LV];
+        pi = Math.max(0, Math.min(PG.length - 1, Number(state.cursor.page) || 0));
+        showPg(); go('flow');
+      }
+      cache(); if (dirty || packet) save();
+    } catch (error) {user = null; $('lgFb').textContent = error.message || 'Tidak dapat memuat jawaban. Periksa koneksi lalu coba lagi.';}
+    finally {loading = false;}
+  };
+  const navigate = go;
+  go = function (id) {
+    if (!user && !MODE_GURU && !['cover', 'ready', 'login', 'guru', 'profil', 'petunjuk', 'capaian'].includes(id)) return navigate('login');
+    capture(); const result = navigate.apply(this, arguments); restore();
+    if (learning() && !loading) {state.cursor = {screen: id, topik, level: LV, page: pi}; changed();}
+    status.hidden = !user || MODE_GURU || ['cover', 'ready', 'login'].includes(id);
+    return result;
+  };
+  const show = showPg;
+  showPg = function () {const r = show.apply(this, arguments); $('flowBody').dataset.progressKey = ['flow', topik, LV, pi].join('|'); restore(); return r;};
+  const repeatDrag = ddUlang;
+  ddUlang = function () {delete state.drag[pageKey()]; const r = repeatDrag.apply(this, arguments); capture(); return r;};
+  // pi/topik/LV dapat berubah sebelum showPg: simpan halaman lama sebelum tombol navigasi berjalan.
+  document.addEventListener('click', () => capture(), true);
+  document.addEventListener('input', () => capture());
+  document.addEventListener('change', () => capture());
+  document.addEventListener('pointerup', () => setTimeout(capture, 0));
+  document.addEventListener('click', () => setTimeout(capture, 0));
+  document.addEventListener('keydown', e => {if (e.key === 'Enter' || e.key === ' ') setTimeout(capture, 0);});
+  const storeAnswers = simpanJawaban;
+  simpanJawaban = function () {storeAnswers.apply(this, arguments); changed();};
+  for (const [name, original] of [['hasilTes', hasilTes], ['hasilAkhir', hasilAkhir]]) {
+    window[name] = function (el, score) {
+      capture();
+      if (user && !MODE_GURU) state.submissions[name === 'hasilTes' ? 'tes' : 'asesmen'] = {score, time: new Date().toLocaleString('id-ID')};
+      const r = original.apply(this, arguments); changed(); save(); return r;
+    };
+  }
+  window.addEventListener('online', save);
+  setInterval(save, 15000);
+  document.addEventListener('visibilitychange', () => {if (document.hidden) {capture(); save();}});
+  window.addEventListener('pagehide', () => {capture(); cache();});
+})();
+
+</script>
 </body>
 </html>
